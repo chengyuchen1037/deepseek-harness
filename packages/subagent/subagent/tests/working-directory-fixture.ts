@@ -15,6 +15,10 @@ class FixtureWorkingDirectory extends Service {
     return this.directories.get(session) ?? session?.header.cwd ?? process.cwd()
   }
 
+  environment(_session: Session): { readonly id: string; readonly cwd: string } | undefined {
+    return undefined
+  }
+
   async ensure(agent: Agent, signal?: AbortSignal): Promise<string> {
     signal?.throwIfAborted()
     return this.get(agent.session)
