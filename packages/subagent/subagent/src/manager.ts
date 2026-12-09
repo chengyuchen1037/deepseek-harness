@@ -9,7 +9,7 @@
 import { randomUUID } from 'node:crypto'
 import { isAbsolute, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import type {} from '@deepseek-ai/dsh-working-directory'
+import type { WorkingDirectoryService } from '@deepseek-ai/dsh-working-directory'
 import { FiberState, type Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentOptions, CreateAgentOptions, ModelSelection } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -98,6 +98,8 @@ type MaterializeInputs = MaterializeBase & (
       parent: Agent
       /** Absolute initial directory captured before provider preparation. */
       cwd: string
+      /** Tool environment captured at delegation, or undefined for the local environment. */
+      environment: { readonly id: string; readonly cwd: string } | undefined
       seed: readonly SessionEvent[] | undefined
       meta: NonNullable<CreateAgentOptions['meta']>
       /** Exact parent-log prefix length inside {@link seed}. */
@@ -131,6 +133,32 @@ interface Materialization {
 
 /** Residency state observed by the natural-settlement watcher. */
 type SettlementState = 'closed' | 'retry' | 'wait' | 'ready'
+
+/**
+ * Align a newly created child Session's tool environment with the target captured at delegation.
+ * Runs after `workingDirectory.set`, whose local move clears any seed environment, and records an
+ * event only when `workingDirectory.environment(session)` would otherwise differ from `target`.
+ */
+function applyChildToolEnvironment(
+  session: Session,
+  workingDirectory: Pick<WorkingDirectoryService, 'environment'>,
+  localCwd: string,
+  target: { readonly id: string; readonly cwd: string } | undefined,
+): void {
+  const current = workingDirectory.environment(session)
+  if (target === undefined) {
+    if (current !== undefined) {
+      session.append('workspace-root/change', { cwd: localCwd })
+    }
+    return
+  }
+  if (current === undefined || current.id !== target.id || current.cwd !== target.cwd) {
+    session.append('workspace-root/change', {
+      cwd: localCwd,
+      environment: { id: target.id, cwd: target.cwd },
+    })
+  }
+}
 
 /** Result of the final child-lock settlement decision. */
 type SettlementAttempt =
@@ -367,12 +395,18 @@ export class SubagentManager {
       // Capture before the first await: a later parent switch belongs to the
       // parent's future, not to this child.
       const delegatedPolicies = captureDelegatedPolicyOverrides(parent)
+      const parentCwd = this.ctx.workingDirectory.get(parent.session)
+      const parentEnvironment = this.ctx.workingDirectory.environment(parent.session)
 
       if (spec.agentOptions?.provider !== undefined || spec.agentOptions?.model !== undefined
         || spec.agentOptions?.reasoningEffort !== undefined) {
         await this.validateModelSelection(parent.ctx, initialModel, signal)
       }
       const cwd = await this.resolveDirectory(spec, signal)
+      let environment = parentEnvironment
+      if (spec.cwd !== undefined && cwd !== parentCwd) {
+        environment = undefined
+      }
       const prepared = await prepare({
         sessionId: childId,
         cwd,
@@ -407,6 +441,7 @@ export class SubagentManager {
           create: {
             parent,
             cwd,
+            environment,
             seed,
             meta: childSessionMeta(parent, childDepth, prepared.seed !== undefined, spec.agentPreset),
             inheritedEventCount,
@@ -1034,7 +1069,8 @@ export class SubagentManager {
           if (workingDirectory === undefined) {
             throw new SubagentError('local subagents require the working-directory service', 'WORKING_DIRECTORY_UNAVAILABLE')
           }
-          await workingDirectory.set(child, create.cwd, inputs.signal)
+          const localCwd = await workingDirectory.set(child, create.cwd, inputs.signal)
+          applyChildToolEnvironment(child.session, workingDirectory, localCwd, create.environment)
         }
         if (inputs.composition.agentPreset === undefined) await applyChildComposition(childCtx, create?.parent, inputs.composition)
         if (inputs.outputSchema !== undefined) {
